@@ -1350,23 +1350,11 @@ expr2tc smt_solver_baset::tuple_get_array_elem(
   return get_array_elem(array, index, get_flattened_array_subtype(subtype));
 }
 
-/* Bitwuzla 0.9.x cannot reason about constant arrays: its array solver bails
- * on any access to one, and formulas only appear to work when preprocessing
- * substitutes the constant array away first. Whether it does is not
- * predictable (regression/esbmc-unix2/pthread_cancel_basic_fail and
- * regression/esbmc-solidity/mapping_8 answer UNKNOWN), so keep Bitwuzla on
- * camada's lazy lowering and let every other backend use its own.
- *
- * Except under --smt-during-symex, where every incremental check re-solves the
- * lazy lowering's per-index axioms: incremental-smt/incremental-31 makes 1420
- * checks and takes ~10s native against ~600s lazy. */
+/* Every backend, Bitwuzla included since 0.11, handles constant arrays
+ * natively; camada's lazy lowering cannot store one inside another array. */
 camada::ConstArrayLowering smt_solver_baset::const_array_lowering() const
 {
-  if (
-    solver->getSolverKind() != camada::SolverKind::Bitwuzla ||
-    options.get_bool_option("smt-during-symex"))
-    return camada::ConstArrayLowering::Auto;
-  return camada::ConstArrayLowering::Lazy;
+  return camada::ConstArrayLowering::Auto;
 }
 
 smt_astt smt_solver_baset::convert_array_of(
