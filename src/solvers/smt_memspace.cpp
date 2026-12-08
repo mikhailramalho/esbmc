@@ -101,6 +101,86 @@ smt_astt smt_solver_baset::convert_ptr_cmp(
   return convert_ast(op);
 }
 
+smt_astt
+smt_solver_baset::convert_ptr_eq(const expr2tc &side1, const expr2tc &side2)
+{
+  smt_astt same = ast_eq(convert_ast(side1), convert_ast(side2));
+  /* Only NULL has address 0 (#7008), so a pointer is at NULL's address only
+   * when it is NULL. */
+  for (const expr2tc *side : {&side1, &side2})
+    if (is_symbol2t(*side) && to_symbol2t(*side).thename == "NULL")
+      return same;
+
+  smt_astt by_address =
+    mk_smt_symbol(mk_fresh_name("smt_solver_baset::ptr_eq"), boolean_sort);
+  ptr_eq_sites.push_back({by_address, side1, side2, ctx_level, {}});
+  return mk_or(same, by_address);
+}
+
+/* Offsetting a pointer made from an integer outside every object keeps it in
+ * INVALID, so it differs from a pointer into a real object at the same address
+ * (#10905). Such a pointer's object is one convert_typecast_to_ptr() named; a
+ * pointer of unknown origin keeps comparing by (object, offset). */
+void smt_solver_baset::close_ptr_eq_sites()
+{
+  const type2tc addr_type = ptraddr_type2();
+  smt_astt invalid = convert_terminal(
+    constant_int2tc(addr_type, pointer_logic.back().get_invalid_object()));
+  for (ptr_eq_sitet &site : ptr_eq_sites)
+  {
+    if (site.closed_at)
+      continue;
+    site.closed_at = ctx_level;
+
+    if (int_to_ptr_objects.empty())
+    {
+      assert_ast(mk_not(site.by_address));
+      continue;
+    }
+
+    ast_vec from_integer;
+    for (const expr2tc *side : {&site.side1, &site.side2})
+    {
+      smt_astt obj = convert_ast(pointer_object2tc(addr_type, *side));
+      ast_vec names;
+      for (const int_to_ptr_objectt &c : int_to_ptr_objects)
+        names.push_back(ast_eq(obj, c.object));
+      from_integer.push_back(
+        mk_and(ast_eq(obj, invalid), make_n_ary_or(names)));
+    }
+    smt_astt same_address = convert_ast(equality2tc(
+      typecast2tc(addr_type, site.side1), typecast2tc(addr_type, site.side2)));
+    assert_ast(ast_eq(
+      site.by_address, mk_and(make_n_ary_or(from_integer), same_address)));
+  }
+}
+
+smt_astt smt_solver_baset::divide_by_element_size(
+  const expr2tc &diff,
+  const expr2tc &size)
+{
+  const type2tc &type = diff->type;
+  smt_astt d = convert_ast(diff);
+  if (is_constant_int2t(size) && is_power_of_two(to_constant_int2t(size).value))
+  {
+    const unsigned int k = to_constant_int2t(size).value.floorPow2();
+    const unsigned int w = type->get_width();
+    if (k == 0)
+      return d;
+
+    if (!int_encoding && k + 1 < w)
+    {
+      smt_astt zero = mk_smt_bv(BigInt(0), w);
+      smt_astt bias =
+        mk_ite(mk_bvslt(d, zero), mk_smt_bv(BigInt::power2(k) - 1, w), zero);
+      return mk_bvashr(mk_bvadd(d, bias), mk_smt_bv(BigInt(k), w));
+    }
+  }
+
+  smt_astt s = convert_ast(typecast2tc(type, size));
+  return int_encoding ? mk_truncated_div(type, d, s) : mk_bvsdiv(d, s);
+}
+
 smt_astt smt_solver_baset::convert_pointer_arith(
   const expr2tc &expr,
   const type2tc &type)
@@ -173,10 +253,7 @@ smt_astt smt_solver_baset::convert_pointer_arith(
       assert(
         !is_constant_int2t(type_size) || !is_constant_int2t(side2_size) ||
         type_size == side2_size);
-      type_size = typecast2tc(the_ptr_offs->type, type_size); // diff is signed
-      expr2tc ptr_diff = div2tc(the_ptr_offs->type, the_ptr_offs, type_size);
-
-      return convert_ast(ptr_diff);
+      return divide_by_element_size(the_ptr_offs, type_size);
     }
     else
     {
@@ -439,6 +516,19 @@ smt_astt smt_solver_baset::init_pointer_obj(
   expr2tc no_wraparound = greaterthanequal2tc(end_sym, start_sym);
   assert_expr(no_wraparound);
 
+  /* On a 64-bit target 2^63 lies in the non-canonical gap between user and
+   * kernel addresses, so no object of at most PTRDIFF_MAX bytes crosses it and
+   * the addresses inside one convert to intptr_t without wrapping (#10918).
+   * A larger size, which only --no-vla-size-check lets through, could not fit
+   * on either side, and layout is asserted on every path (#8048). */
+  if (ptr_loc_type->get_width() == 64)
+  {
+    const expr2tc top = constant_int2tc(ptr_loc_type, BigInt::power2m1(63));
+    assert_expr(implies2tc(
+      and2tc(lessthanequal2tc(the_size, top), lessthanequal2tc(start_sym, top)),
+      lessthanequal2tc(end_sym, top)));
+  }
+
   /* An object's address is a multiple of its type's alignment (C11 6.2.8,
    * [basic.align]), so constrain the base address to it. This covers both an
    * explicit alignas and the natural alignment every other object has; without
@@ -455,7 +545,17 @@ smt_astt smt_solver_baset::init_pointer_obj(
      * leaves unconstrained, no longer reads as aligned there (#7707). */
     const BigInt a = object_base_alignment(*type, size, ns);
 
-    if (a > 1)
+    if (
+      a > 1 && !int_encoding && is_power_of_two(a) &&
+      a.floorPow2() < ptr_loc_type->get_width())
+    {
+      // start % 2^k == 0 exactly when the low k bits of start are zero.
+      const unsigned int k = a.floorPow2();
+      const type2tc low_type = get_uint_type(k);
+      assert_expr(equality2tc(
+        extract2tc(low_type, start_sym, k - 1, 0), gen_zero(low_type)));
+    }
+    else if (a > 1)
     {
       expr2tc mod =
         modulus2tc(ptr_loc_type, start_sym, constant_int2tc(ptr_loc_type, a));
@@ -706,54 +806,83 @@ void smt_solver_baset::init_addr_space_array()
   addr_space_data.back()[1] = false;
 }
 
+static expr2tc addrspace_array(unsigned int version, unsigned int member)
+{
+  return symbol2tc(
+    array_type2tc(ptraddr_type2(), expr2tc(), true),
+    std::string(
+      member ? "__ESBMC_addrspace_end_" : "__ESBMC_addrspace_start_") +
+      std::to_string(version));
+}
+
+static expr2tc range_member(const expr2tc &range, unsigned int member)
+{
+  if (is_constant_struct2t(range))
+    return to_constant_struct2t(range).datatype_members[member];
+  const struct_type2t &t = to_struct_type(range->type);
+  return member2tc(t.members[member], range, t.member_names[member]);
+}
+
 void smt_solver_baset::bump_addrspace_array(
   unsigned int idx,
   const expr2tc &val)
 {
-  /* Defer: the version number still advances, so get_cur_addrspace_ident()
-   * keeps naming the array a reader would see, but nothing reaches the solver
-   * until one does. See pending_addrspace_stores. */
-  addr_space_sym_num.back()++;
-  pending_addrspace_stores.back().push_back({idx, val});
+  const unsigned int version = ++addr_space_sym_num.back();
+  addrspace_stores.push_back({version, idx, val, ctx_level, std::nullopt});
+  if (base_addrspace_tied)
+    tie_base_addrspace(idx, val);
 }
 
-void smt_solver_baset::flush_addrspace_stores()
+void smt_solver_baset::assert_addrspace_stores(unsigned int version)
 {
-  if (pending_addrspace_stores.back().empty())
-    return;
-
-  /* Replay in construction order: each store builds on the version before it,
-   * so the chain cannot be collapsed or reordered. Move the buffer out first --
-   * convert_assign() re-enters conversion, which may reach this function
-   * again, and the emptied buffer is what stops it recursing. */
-  std::vector<addrspace_store> pending;
-  pending.swap(pending_addrspace_stores.back());
-
-  unsigned int version = addr_space_sym_num.back() - pending.size();
-  for (const addrspace_store &s : pending)
+  // Indexed: converting a store must not invalidate the walk.
+  for (size_t i = 0; i < addrspace_stores.size(); i++)
   {
-    expr2tc oldname = symbol2tc(
-      addr_space_arr_type,
-      "__ESBMC_addrspace_arr_" + std::to_string(version++));
-    expr2tc store = with2tc(
-      addr_space_arr_type,
-      oldname,
-      constant_int2tc(machine_ptr, BigInt(s.idx)),
-      s.val);
-    expr2tc newname = symbol2tc(
-      addr_space_arr_type, "__ESBMC_addrspace_arr_" + std::to_string(version));
-    convert_assign(equality2tc(newname, store));
+    addrspace_storet &s = addrspace_stores[i];
+    if (s.version > version || s.asserted_at)
+      continue;
+    expr2tc obj = constant_int2tc(machine_ptr, BigInt(s.idx));
+    for (unsigned int m = 0; m < 2; m++)
+    {
+      expr2tc old_arr = addrspace_array(s.version - 1, m);
+      expr2tc store =
+        with2tc(old_arr->type, old_arr, obj, range_member(s.range, m));
+      convert_assign(equality2tc(addrspace_array(s.version, m), store));
+    }
+    s.asserted_at = ctx_level;
   }
 }
 
-std::string smt_solver_baset::get_cur_addrspace_ident()
+expr2tc smt_solver_baset::addrspace_read(
+  unsigned int version,
+  unsigned int member,
+  const expr2tc &obj)
 {
-  /* The only two callers (both pointer-cast paths in smt_casts.cpp) index the
-   * array they name, so this is the point where the deferred stores have to
-   * exist. */
-  flush_addrspace_stores();
+  assert_addrspace_stores(version);
+  return index2tc(ptraddr_type2(), addrspace_array(version, member), obj);
+}
 
-  std::stringstream ss;
-  ss << "__ESBMC_addrspace_arr_" << addr_space_sym_num.back();
-  return ss.str();
+void smt_solver_baset::tie_base_addrspace(unsigned int idx, const expr2tc &val)
+{
+  expr2tc obj = constant_int2tc(machine_ptr, BigInt(idx));
+  for (unsigned int m = 0; m < 2; m++)
+    assert_expr(equality2tc(
+      addrspace_read(base_addrspace, m, obj), range_member(val, m)));
+}
+
+void smt_solver_baset::tie_base_addrspace_to_objects()
+{
+  if (base_addrspace_tied)
+    return;
+  for (const auto &[id, may_be_freed] : addr_space_data.back())
+    tie_base_addrspace(
+      id,
+      symbol2tc(
+        addr_space_type, "__ESBMC_ptr_addr_range_" + std::to_string(id)));
+  base_addrspace_tied = ctx_level;
+}
+
+unsigned int smt_solver_baset::cur_addrspace() const
+{
+  return addr_space_sym_num.back();
 }

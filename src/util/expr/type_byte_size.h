@@ -25,12 +25,15 @@ BigInt member_offset(
  * value_sett::get_reference_set_rec does. They live here so the two directions
  * share a file and the conventions they must agree on -- padding as explicit
  * members, unions overlaid at zero, ns.follow before measuring -- are held in
- * one place rather than by comment (esbmc/esbmc#6981, R31/R32). */
+ * one place rather than by comment (esbmc/esbmc#6981, R31/R32). With
+ * @p any_pointer, a pointer `target` also matches a pointer of another pointee
+ * type, which holds the same address. */
 std::vector<std::string> member_paths_at_offset(
   const type2tc &type,
   const BigInt &offset,
   const type2tc &target,
-  const namespacet &ns);
+  const namespacet &ns,
+  bool any_pointer = false);
 
 /* As above, but for a descriptor carrying no constant offset: no single path is
  * selected, so every path of the right type is possible. No size is consulted,
@@ -72,6 +75,10 @@ std::size_t ext_int_representation_bytes(const typet &type);
  * present, 1 when packed, otherwise the natural alignment implied by the
  * type's layout. */
 BigInt alignment(const typet &type, const namespacet &ns);
+
+/* Whether a member's alignment counts toward its record's: padding never does,
+ * and an unnamed bit-field does only where the target says so (#9383). */
+bool raises_record_alignment(const struct_union_typet::componentt &c);
 
 /* The alignment an access of `bytes` bytes needs: 8-byte scalars take the
  * target's ABI alignment, which i386 puts at 4 (#8694). */

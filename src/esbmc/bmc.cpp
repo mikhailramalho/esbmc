@@ -28,6 +28,7 @@
 #include <esbmc/bmc.h>
 #include <esbmc/property_report.h>
 #include <fstream>
+#include <goto-programs/goto_loop_invariant.h>
 #include <goto-programs/goto_loops.h>
 #include <goto-symex/trace/build_goto_trace.h>
 #include <goto-symex/symex_invariant.h>
@@ -48,6 +49,7 @@
 #include <util/irep/migrate.h>
 #include <util/base/cwe_mapping.h>
 #include <util/symtab/show_symbol_table.h>
+#include <util/base/threads.h>
 #include <util/base/time_stopping.h>
 #include <util/ssa/cache.h>
 #include <util/ssa/fingerprint.h>
@@ -56,6 +58,36 @@
 #include <atomic>
 #include <vector>
 #include <nlohmann/json.hpp>
+
+// Caller holds reached_claims_mutex, protecting both the set and its snapshot.
+static void record_covered_branch(
+  const std::string &condition,
+  const std::string &location,
+  size_t reached)
+{
+  if (
+    !goto_coveraget::covered_set_outpath.empty() &&
+    goto_coveraget::covered_set.emplace(condition, location).second)
+  {
+    goto_coveraget::write_covered_set_atomic();
+    goto_coveraget::covered_run.fetch_add(1, std::memory_order_relaxed);
+  }
+  goto_coveraget::live_reached.store(reached, std::memory_order_relaxed);
+}
+
+static bool strategy_reports_coverage(const optionst &options)
+{
+  return options.get_bool_option("k-induction") ||
+         options.get_bool_option("incremental-bmc");
+}
+
+static bool reports_bounded_coverage(const optionst &options)
+{
+  return options.get_bool_option("base-case") &&
+         !options.get_bool_option("forward-condition") &&
+         !options.get_bool_option("inductive-step") &&
+         !strategy_reports_coverage(options);
+}
 
 static std::string ctest_output_dir(const optionst &options)
 {
@@ -236,13 +268,12 @@ bmct::bmct(goto_functionst &funcs, optionst &opts, contextt &_context)
   if (options.get_bool_option("smt-during-symex"))
   {
     runtime_solver = create_solver(ns, options);
+    auto equation =
+      std::make_shared<runtime_encoded_equationt>(ns, *runtime_solver);
+    equation->pre_register_addresses(funcs);
 
     symex = std::make_unique<reachability_treet>(
-      funcs,
-      ns,
-      options,
-      std::make_shared<runtime_encoded_equationt>(ns, *runtime_solver),
-      _context);
+      funcs, ns, options, equation, _context);
   }
   else
   {
@@ -262,16 +293,15 @@ void bmct::successful_trace(const symex_target_equationt &eq [[maybe_unused]])
   if (options.get_bool_option("result-only"))
     return;
 
-  std::string witness_graphml_output =
-    options.get_option("witness-output-graphml");
-  std::string witness_yaml_output = options.get_option("witness-output-yaml");
+  std::vector<std::pair<locationt, std::string>> invariants = loop_invariants;
+  if (proves_loop_invariants())
+  {
+    const auto checked = checked_loop_invariants(program, ns);
+    invariants.insert(invariants.end(), checked.begin(), checked.end());
+  }
 
   goto_tracet goto_trace;
-  if (witness_graphml_output != "")
-    correctness_graphml_goto_trace(options, ns, goto_trace);
-
-  if (witness_yaml_output != "")
-    correctness_yaml_goto_trace(options, ns, goto_trace);
+  write_correctness_witnesses(options, ns, goto_trace, {}, invariants);
 
   // On a successful verification there is no error trace, but dead-store
   // advisories (CWE-563) are still valid and must reach SARIF. Emit an
@@ -308,6 +338,34 @@ static bool is_loop_invariant_obligation(const locationt &location)
          property == "assigns compliance";
 }
 
+// Whether \p step is a loop-invariant havoc that \p smt_conv's model runs
+// through. Witness validation havocs only on a side branch before the real
+// loop, so a havoc earlier in the trace need not lie on the violating path
+// (issue #10641). A guard the model leaves undetermined counts as run.
+static bool runs_invariant_havoc(
+  const symex_target_equationt::SSA_stept &step,
+  smt_convt &smt_conv)
+{
+  return step.is_assignment() && step.source.pc->loop_invariant_havoc &&
+         !smt_conv.l_get(step.guard).is_false();
+}
+
+// Whether the model of \p eq runs a loop-invariant havoc before the one claim
+// the claim slicer kept.
+static bool model_runs_invariant_havoc(
+  const symex_target_equationt &eq,
+  smt_convt &smt_conv)
+{
+  for (const auto &step : eq.SSA_steps)
+  {
+    if (step.is_assert() && !step.ignore)
+      return false;
+    if (runs_invariant_havoc(step, smt_conv))
+      return true;
+  }
+  return false;
+}
+
 // Attached to a claim downgraded from Failed to Unknown because the only trace
 // violating it runs through a --loop-invariant-check havoc (issue #7480).
 static const char *const weak_invariant_note =
@@ -318,7 +376,8 @@ void bmct::record_satisfiable_claim(
   const claim_slicer &claim,
   const property_locationt &loc,
   bool inductive_step,
-  symex_target_equationt &local_eq)
+  symex_target_equationt &local_eq,
+  smt_convt &smt_conv)
 {
   // Neither answer refutes the program. An inductive-step run starts from an
   // arbitrary state, and a claim downstream of a loop-invariant havoc is
@@ -342,10 +401,11 @@ void bmct::record_satisfiable_claim(
   }
 
   // A claim downstream of the havoc is unknowable only while the abstraction
-  // admits it holding (issue #7585).
+  // admits an execution that avoids it (issues #7585, #10642).
   if (
     claim.claim_after_invariant_havoc &&
     !is_loop_invariant_obligation(claim.claim_location) &&
+    model_runs_invariant_havoc(local_eq, smt_conv) &&
     check_claim_unsatisfiable(local_eq) != P_UNSATISFIABLE)
   {
     weak_invariant_detected = true;
@@ -377,7 +437,7 @@ void bmct::record_violated_properties(
 
   for (const auto &step : eq.SSA_steps)
   {
-    if (step.is_assignment() && step.source.pc->loop_invariant_havoc)
+    if (runs_invariant_havoc(step, smt_conv))
       seen_invariant_havoc = true;
 
     if (!step.is_assert() || step.ignore)
@@ -406,6 +466,47 @@ void bmct::record_violated_properties(
   }
 }
 
+void bmct::solve_past_the_abstraction(
+  smt_resultt result,
+  symex_target_equationt &eq)
+{
+  // Inductive-step and forward-condition models witness no violation, and a
+  // --smt-during-symex solver cannot be replaced by a fresh one.
+  if (
+    result != P_SATISFIABLE || options.get_bool_option("inductive-step") ||
+    options.get_bool_option("forward-condition") ||
+    options.get_bool_option("smt-during-symex"))
+    return;
+
+  std::vector<symex_target_equationt::SSA_stept *> set_aside;
+  while (runtime_solver->has_model())
+  {
+    record_violated_properties(*runtime_solver, eq);
+    if (!violates_only_the_abstraction())
+      break;
+
+    const size_t before = set_aside.size();
+    for (auto &step : eq.SSA_steps)
+      if (
+        step.is_assert() && !step.ignore &&
+        !runtime_solver->l_get(step.cond_expr).is_true())
+      {
+        step.ignore = true;
+        set_aside.push_back(&step);
+      }
+    if (set_aside.size() == before)
+      break;
+
+    std::unique_ptr<smt_convt> next = create_solver(ns, options);
+    if (run_decision_procedure(*next, eq) != P_SATISFIABLE)
+      break;
+    runtime_solver = std::move(next);
+  }
+
+  for (auto *step : set_aside)
+    step->ignore = false;
+}
+
 void bmct::error_trace(smt_convt &smt_conv, const symex_target_equationt &eq)
 {
   if (options.get_bool_option("result-only"))
@@ -415,6 +516,9 @@ void bmct::error_trace(smt_convt &smt_conv, const symex_target_equationt &eq)
 
   goto_tracet goto_trace;
   build_goto_trace(eq, smt_conv, goto_trace);
+  for (const goto_trace_stept &step : goto_trace.steps)
+    if (step.is_assert() && !step.guard)
+      violated_claim = step.comment;
 
   std::string output_file = options.get_option("cex-output");
   if (output_file != "")
@@ -430,7 +534,7 @@ void bmct::error_trace(smt_convt &smt_conv, const symex_target_equationt &eq)
     violation_graphml_goto_trace(options, ns, goto_trace);
 
   if (witness_yaml_output != "")
-    violation_yaml_goto_trace(options, ns, goto_trace);
+    violation_yaml_goto_trace(options, ns, goto_trace, program);
 
   if (!options.get_option("sarif-output").empty())
   {
@@ -640,9 +744,9 @@ void bmct::report_violation()
     report_unknown();
 }
 
-/// UNSAT iff no feasible path satisfies the kept claim. A violation found
-/// downstream of a loop-invariant havoc is then one the invariant itself
-/// forces, not an artefact of the abstraction (issue #7585).
+/// UNSAT iff every feasible execution violates the kept claim. A violation
+/// found downstream of a loop-invariant havoc is then one the invariant itself
+/// forces, not an artefact of the abstraction (issues #7585, #10642).
 smt_resultt
 bmct::check_claim_unsatisfiable(symex_target_equationt &local_eq) const
 {
@@ -652,7 +756,8 @@ bmct::check_claim_unsatisfiable(symex_target_equationt &local_eq) const
   return solver->dec_solve();
 }
 
-/// Whether the invariant leaves the claim at \p claim_index no way to hold.
+/// Whether the invariant leaves the claim at \p claim_index no way to be
+/// avoided.
 /// The single-formula path has no per-claim equation, so slice one the way
 /// multi_property_check does and run the same probe.
 bool bmct::invariant_refutes(
@@ -1233,10 +1338,7 @@ static std::string prettify_solidity_expr(const std::string &expr)
   return s;
 }
 
-// Parse location string "file X line Y column Z function F" into components.
-// A file path may contain spaces (util/location.cpp does not quote it), so a
-// string-valued field is the run of words up to the next keyword rather than a
-// single whitespace-delimited token.
+// Parse location string "file X line Y column Z function F" into components
 static nlohmann::json parse_claim_location(const std::string &loc)
 {
   nlohmann::json j;
@@ -1366,12 +1468,114 @@ count_reached_goals(const std::unordered_set<std::string> &reached_claims)
   return reached;
 }
 
+static void report_branch_coverage(
+  const optionst &options,
+  const std::unordered_set<std::string> &reached_claims)
+{
+  const size_t total = goto_coveraget::total_branch;
+  const bool cov_set_active = !goto_coveraget::covered_set_outpath.empty();
+
+  // With the cross-run covered-set, the numerator is the universe edges
+  // either witnessed this run or already persisted.
+  size_t tracked_instance = count_reached_goals(reached_claims);
+  if (cov_set_active)
+  {
+    tracked_instance = 0;
+    for (const auto &[cond, loc] : goto_coveraget::all_claims)
+      if (
+        goto_coveraget::covered_set.count({cond, loc}) ||
+        reached_claims.count(cond + "\t" + loc))
+        ++tracked_instance;
+  }
+  log_success("\n[Coverage]\n");
+  log_result("Branches : {}", total);
+  log_result("Reached : {}", tracked_instance);
+
+  // show claims
+  if (options.get_bool_option("branch-coverage-claims"))
+  {
+    // reached claims:
+    for (const auto &claim : reached_claims)
+      log_status("  {}", prettify_solidity_expr(claim));
+  }
+
+  if (total != 0)
+    log_result("Branch Coverage: {}%", tracked_instance * 100.0 / total);
+  else
+    log_result("Branch Coverage: N/A (no branches)");
+
+  // Re-sync the signal-safe snapshot to the AUTHORITATIVE number:
+  // this is the only place reached_claims is erased (short-circuit /
+  // non-universe pruning above), and tracked_instance is exactly the
+  // mode-correct numerator just printed. Storing it into the active
+  // counter makes a subsequent kill (e.g. inductive step after the
+  // base-case report) emit the exact post-report coverage, not a
+  // pre-report lower bound.
+  if (cov_set_active)
+    goto_coveraget::covered_run.store(
+      tracked_instance, std::memory_order_relaxed);
+  else
+    goto_coveraget::live_reached.store(
+      tracked_instance, std::memory_order_relaxed);
+
+  // Merge witnessed universe edges into the persisted set before the final
+  // atomic rewrite. Previously witnessed edges remain covered.
+  if (cov_set_active)
+  {
+    for (const auto &[cond, loc] : goto_coveraget::all_claims)
+      if (reached_claims.count(cond + "\t" + loc))
+        goto_coveraget::covered_set.emplace(cond, loc);
+    goto_coveraget::write_covered_set_atomic();
+    log_success(
+      "coverage covered-set written to {}",
+      goto_coveraget::covered_set_outpath);
+  }
+}
+
+static void report_truncated_coverage(const optionst &options)
+{
+  std::lock_guard lk(goto_functionst::truncated_loops_mutex);
+  if (
+    !goto_functionst::truncated_loops.empty() &&
+    options.get_bool_option("no-unwinding-assertions"))
+  {
+    log_warning(
+      "Coverage may be UNDER-REPORTED: {} loop(s) hit the unwind bound "
+      "while --no-unwinding-assertions was active, so the paths that "
+      "needed more iterations were silently assumed away. Goals reachable "
+      "only through those paths are counted as uncovered. Raise --unwind, "
+      "use --unwindset/--unwindsetname for the specific loop, or switch to "
+      "--k-induction / --incremental-bmc. Loops truncated:",
+      goto_functionst::truncated_loops.size());
+    for (const auto &l : goto_functionst::truncated_loops)
+      log_warning("  {}", l);
+  }
+}
+
+static void
+annotate_partial_coverage(nlohmann::json &report, const std::string &reason)
+{
+  const bool partial = !reason.empty();
+  report["partial"] = partial;
+  report["summary"]["partial"] = partial;
+  if (partial)
+  {
+    report["partial_reason"] = reason;
+    report["summary"]["partial_reason"] = reason;
+    report["summary"]["claims_decided"] =
+      goto_coveraget::live_decided.load(std::memory_order_relaxed);
+    report["summary"]["claims_total"] =
+      goto_coveraget::claims_total_atomic.load(std::memory_order_relaxed);
+  }
+}
+
 void report_coverage(
   const optionst &options,
   std::unordered_set<std::string> &reached_claims,
   const std::unordered_multiset<std::string> &reached_mul_claims,
   pytest_generator &pytest_gen,
-  ctest_generator &ctest_gen)
+  ctest_generator &ctest_gen,
+  const std::string &partial_reason)
 {
   // --dead-code-check reuses the coverage machinery for instrumentation but
   // reports its results as CWE-561 advisories rather than a coverage summary.
@@ -1402,6 +1606,8 @@ void report_coverage(
   // (false) for valid invocations like `--k-path-coverage` (no value) or
   // `--k-path-coverage=0` (rejected at parse time, but defensive here).
   bool is_k_path_cov = options.get_bool_option("k-path-coverage-enabled");
+
+  report_truncated_coverage(options);
 
   if (is_assert_cov)
   {
@@ -1584,24 +1790,7 @@ void report_coverage(
 
   else if (is_branch_cov)
   {
-    const size_t total = goto_coveraget::total_branch;
-    const size_t tracked_instance = count_reached_goals(reached_claims);
-    log_success("\n[Coverage]\n");
-    log_result("Branches : {}", total);
-    log_result("Reached : {}", tracked_instance);
-
-    // show claims
-    if (options.get_bool_option("branch-coverage-claims"))
-    {
-      // reached claims:
-      for (const auto &claim : reached_claims)
-        log_status("  {}", prettify_solidity_expr(claim));
-    }
-
-    if (total != 0)
-      log_result("Branch Coverage: {}%", tracked_instance * 100.0 / total);
-    else
-      log_result("Branch Coverage: N/A (no branches)");
+    report_branch_coverage(options, reached_claims);
   }
 
   else if (is_branch_func_cov)
@@ -1745,11 +1934,18 @@ void report_coverage(
     for (const auto &f : source_files)
       report["source_files"].push_back(f);
     report["claims"] = claims_json;
+    annotate_partial_coverage(report, partial_reason);
     report["summary"]["total"] = total;
     report["summary"]["covered"] = covered_count;
     report["summary"]["uncovered"] = total - covered_count;
     report["summary"]["percentage"] =
       total > 0 ? covered_count * 100.0 / total : 0.0;
+    // For branch / branch-function modes: explicit "no_branch" marker when the
+    // source has zero branches. Key absent when total > 0 — consumers should
+    // read with default false. Not emitted for condition/assertion/k-path
+    // modes (their zero-claim case has different semantics).
+    if (total == 0 && (is_branch_cov || is_branch_func_cov))
+      report["summary"]["no_branch"] = true;
 
     std::ofstream out("cov-report.json");
     out << report.dump(2) << std::endl;
@@ -1947,6 +2143,43 @@ void bmct::report_coverage_verbose(
   }
 }
 
+/// Whether this run's success proves each loop invariant it checked for every
+/// state of the C program that reaches the loop from main (#10853).
+bool bmct::proves_loop_invariants() const
+{
+  if (
+    options.get_option("witness-output-yaml").empty() ||
+    config.language.lid != language_idt::C ||
+    !(config.main.empty() || config.main == "main"))
+    return false;
+  // Unbounded integers prove a different claim than C's.
+  if (options.get_bool_option("int-encoding"))
+    return false;
+  // These bounds drop the states beyond them without a claim.
+  if (
+    atol(options.get_option("depth").c_str()) > 0 ||
+    atoi(options.get_option("context-bound").c_str()) >= 0)
+    return false;
+  // k-induction's inductive step drops unwinding assertions too, but the
+  // strategy reports it only as part of a full proof.
+  if (options.get_bool_option("inductive-step"))
+  {
+    if (
+      !options.get_bool_option("k-induction") ||
+      options.get_bool_option("k-induction-parallel") ||
+      options.get_bool_option("disable-inductive-step"))
+      return false;
+  }
+  else if (
+    options.get_bool_option("no-unwinding-assertions") ||
+    options.get_bool_option("partial-loops"))
+    return false;
+  // The run reports SUCCESSFUL (report_result).
+  return !options.get_bool_option("kind-violation-found") &&
+         !options.get_bool_option("suppress-bounded-success") &&
+         proves_the_program();
+}
+
 bool bmct::proves_the_program() const
 {
   return !vacuity_detected && !ltl_uninstrumented && run_fully_proved(options);
@@ -2114,7 +2347,10 @@ smt_resultt bmct::start_bmc()
   // something -- except under a k-step strategy, which accumulates into one
   // table that the concluding phase, or the driver, prints once.
   if (reports_final_verdict(res) || reports_multi_property_verdict(options))
+  {
     report_property_verdicts(res);
+    report_reported_properties();
+  }
   report_result(res);
 
   // Dead-store advisories are verdict-independent, but the trace paths that
@@ -2167,7 +2403,10 @@ size_t bmct::barren_interleaving_budget() const
 static void prepare_property_verdicts(const optionst &options)
 {
   if (reports_multi_property_verdict(options))
+  {
     goto_functionst::property_verdicts.clear();
+    goto_functionst::reported_verdicts.clear();
+  }
   else if (is_bounded_round(options))
     goto_functionst::property_verdicts.begin_round();
 }
@@ -2449,6 +2688,21 @@ void bmct::bidirectional_search(
   }
 }
 
+static void report_empty_coverage(const optionst &options)
+{
+  if (
+    options.get_bool_option("multi-property") &&
+    !strategy_reports_coverage(options))
+  {
+    std::unordered_set<std::string> empty_reached;
+    std::unordered_multiset<std::string> empty_mul_reached;
+    pytest_generator empty_pytest;
+    ctest_generator empty_ctest;
+    report_coverage(
+      options, empty_reached, empty_mul_reached, empty_pytest, empty_ctest);
+  }
+}
+
 smt_resultt bmct::run_thread(std::shared_ptr<symex_target_equationt> &eq)
 {
   // Clear collected pytest test data at the start of coverage run
@@ -2535,15 +2789,21 @@ smt_resultt bmct::run_thread(std::shared_ptr<symex_target_equationt> &eq)
 
       // In coverage mode, still print the coverage summary even when all
       // claims are simplified away (e.g., straight-line code with 0 branches).
-      if (options.get_bool_option("multi-property"))
-      {
-        std::unordered_set<std::string> empty_reached;
-        std::unordered_multiset<std::string> empty_mul_reached;
-        pytest_generator empty_pytest;
-        ctest_generator empty_ctest;
-        report_coverage(
-          options, empty_reached, empty_mul_reached, empty_pytest, empty_ctest);
-      }
+      //
+      // BUT NOT under --k-induction / --incremental-bmc. Those drivers run
+      // several bmct phases and emit the authoritative summary themselves
+      // (do_bmc_strategy in esbmc_parseoptions.cpp), from the accumulated
+      // goto_functionst::reached_claims. A phase whose equation simplifies
+      // to zero claims -- which is the normal outcome of the final inductive
+      // step -- would otherwise print a second "[Coverage] ... Reached : 0 ...
+      // Branch Coverage: 0%" block from the deliberately EMPTY sets below,
+      // immediately before the real one. Two blocks, the first always 0%:
+      // any consumer that reads the first match (or greps `head -1`)
+      // concludes k-induction covered nothing, when the run in fact reached
+      // 9/10 on the same input. multi_property_check's own report_coverage
+      // call already carries exactly this guard; this early-return path was
+      // missing it.
+      report_empty_coverage(options);
 
       return P_UNSATISFIABLE;
     }
@@ -2584,6 +2844,7 @@ smt_resultt bmct::run_thread(std::shared_ptr<symex_target_equationt> &eq)
         solver_result.bounded_loop_truncations);
 
     smt_resultt result = run_decision_procedure(*runtime_solver, *eq);
+    solve_past_the_abstraction(result, *eq);
 
     // Per-claim vacuity probe in single-property mode: a whole-equation
     // reachability check would silently miss a vacuous claim whenever some
@@ -2924,6 +3185,133 @@ static void dump_claim_fingerprint(
   out << line << "\n";
 }
 
+static void prioritize_source_claims(
+  const symex_target_equationt &eq,
+  std::vector<size_t> &jobs)
+{
+  const size_t remaining_claims = jobs.size();
+  if (remaining_claims > 0)
+  {
+    std::vector<bool> is_user(remaining_claims + 1, false);
+    size_t counter = 0;
+    for (auto const &step : eq.SSA_steps)
+    {
+      if (!step.is_assert())
+        continue;
+      ++counter;
+      if (counter > remaining_claims)
+        break;
+      const std::string file = step.source.pc->location.get_file().as_string();
+      const bool is_library =
+        file.find("c2goto/library") != std::string::npos ||
+        file.find("/library/") != std::string::npos;
+      is_user[counter] = !is_library;
+    }
+    std::stable_sort(jobs.begin(), jobs.end(), [&is_user](size_t a, size_t b) {
+      return is_user[a] && !is_user[b];
+    });
+  }
+}
+
+static void report_partial_coverage(
+  const optionst &options,
+  std::unordered_set<std::string> &reached_claims,
+  const std::unordered_multiset<std::string> &reached_mul_claims,
+  pytest_generator &pytest_gen,
+  ctest_generator &ctest_gen,
+  const std::string &reason,
+  size_t decided_claims,
+  size_t remaining_claims)
+{
+  log_error(
+    "the per-claim solve loop did not finish ({}). Writing a PARTIAL report "
+    "with the {} of {} claim(s) decided so far, rather than discarding them. "
+    "It is marked partial in the JSON (`partial: true`, and the same under "
+    "`summary`) and on stdout; it must NOT be read as a measurement of this "
+    "program",
+    reason,
+    decided_claims,
+    remaining_claims);
+  // The rescue gets its own handler so that a failure INSIDE it cannot
+  // replace the original reason with its own. Without this, a second
+  // bad_alloc thrown while building the JSON propagates out of the catch
+  // clause in place of the `throw;` below, and the log then blames the
+  // report writer for a run that died in the solver -- the wrong cause,
+  // reported confidently.
+  try
+  {
+    if (reports_bounded_coverage(options))
+      report_coverage(
+        options,
+        reached_claims,
+        reached_mul_claims,
+        pytest_gen,
+        ctest_gen,
+        reason);
+  }
+  catch (const std::bad_alloc &)
+  {
+    log_error(
+      "the PARTIAL report itself could not be built: there was not enough "
+      "memory left to serialise it. {} of {} claim(s) had been decided",
+      decided_claims,
+      remaining_claims);
+  }
+  catch (...)
+  {
+    log_error(
+      "the PARTIAL report itself failed to be written. {} of {} claim(s) had "
+      "been decided",
+      decided_claims,
+      remaining_claims);
+  }
+}
+
+template <typename Work, typename Report>
+static void run_with_partial_coverage_report(Work work, Report emit_partial)
+{
+  try
+  {
+    work();
+  }
+  // Typed arms, not a bare catch(...), because the REASON is the point: a
+  // reader of a partial report has to be able to tell an out-of-memory kill
+  // from a frontend error from an internal invariant, and "unknown exception"
+  // is the answer that sends them back to the log they no longer have.
+  catch (const std::bad_alloc &)
+  {
+    emit_partial(
+      "std::bad_alloc — the process ran out of memory during the "
+      "per-claim solve");
+    throw;
+  }
+  catch (const std::string &e)
+  {
+    emit_partial("error: " + e);
+    throw;
+  }
+  catch (const char *e)
+  {
+    emit_partial(std::string("error: ") + e);
+    throw;
+  }
+  catch (const std::exception &e)
+  {
+    emit_partial(std::string("exception: ") + e.what());
+    throw;
+  }
+  catch (...)
+  {
+    // Reached only by a throw of a type nothing here knows about. Kept rather
+    // than dropped: the alternative is that the one exception nobody
+    // anticipated is also the one that costs the whole report.
+    emit_partial(
+      "an exception of unrecognised type escaped the per-claim "
+      "solve loop");
+    throw;
+  }
+}
+
 smt_resultt bmct::multi_property_check(
   const symex_target_equationt &eq,
   size_t remaining_claims,
@@ -2933,9 +3321,14 @@ smt_resultt bmct::multi_property_check(
   // Initial values
   smt_resultt final_result = P_UNSATISFIABLE;
   std::mutex result_mutex;
-  // Solved in claim order: an unordered container would make the per-claim
-  // solve order — and which claim a shared-solver bug lands on — vary by
-  // standard library.
+  std::atomic<size_t> ce_counter{0};
+  // How many claims this run has decided (a solver verdict came back), for the
+  // partial report of a loop that did not finish.
+  std::atomic<size_t> decided_claims{0};
+  // Sequential default consumes `jobs` in iteration order; using a sorted
+  // vector lets us solve user-source claims before c2goto/library claims so
+  // multi-property doesn't burn the budget on spurious library-side dereference
+  // / overflow checks ahead of the user's real bugs.
   std::vector<size_t> jobs;
 
   // For coverage info
@@ -2986,6 +3379,7 @@ smt_resultt bmct::multi_property_check(
   // is_goto_cov disjunction so the claim_slicer reads the witness
   // comment, matching the form stored in goto_coveraget::all_claims.
   bool is_k_path_cov = options.get_bool_option("k-path-coverage-enabled");
+
   // "Dead code" (advisory) reuses the branch-coverage instrumentation, so it
   // needs the same goto-cov claim handling: claim_slicer must read the probe
   // comment and reached_claims must be keyed by "comment\tloc" to match
@@ -3034,8 +3428,20 @@ smt_resultt bmct::multi_property_check(
   }
 
   // TODO: This is the place to check a cache
+  jobs.reserve(remaining_claims);
   for (size_t i = 1; i <= remaining_claims; i++)
     jobs.push_back(i);
+
+  // Published BEFORE the first solve, so that a run killed during job 1 still
+  // has a denominator to report its partial numerator against. Set here rather
+  // than in the pass, because it is the count of claims that survived
+  // simplification and reached this loop — which is what "decided so far" is a
+  // fraction of, and is not the instrumented path count.
+  goto_coveraget::live_decided.store(0, std::memory_order_relaxed);
+  goto_coveraget::claims_total_atomic.store(
+    remaining_claims, std::memory_order_relaxed);
+
+  prioritize_source_claims(eq, jobs);
 
   /* This is a JOB that will:
    * 1. Generate a solver instance for a specific claim (@parameter i)
@@ -3052,6 +3458,8 @@ smt_resultt bmct::multi_property_check(
    */
   auto job_function = [this,
                        &eq,
+                       &ce_counter,
+                       &decided_claims,
                        &final_result,
                        &result_mutex,
                        &reached_claims,
@@ -3111,6 +3519,8 @@ smt_resultt bmct::multi_property_check(
     claim.run(local_eq.SSA_steps);
 
     const property_locationt &claim_ploc = claim.claim_ploc;
+    const std::string claim_class =
+      reported_property_class(options, claim.claim_location);
 
     if (fail_fast_hit)
     {
@@ -3168,12 +3578,12 @@ smt_resultt bmct::multi_property_check(
     std::string cone_key;
     bool cached_proof = false;
     if (
-      proof_cache_hit(
-        proof_cache.get(),
-        proof_cache_verify,
-        local_eq.SSA_steps,
-        cone_key,
-        cached_proof))
+      claim_class.empty() && proof_cache_hit(
+                               proof_cache.get(),
+                               proof_cache_verify,
+                               local_eq.SSA_steps,
+                               cone_key,
+                               cached_proof))
     {
       record_discharge(
         withhold_proofs,
@@ -3244,6 +3654,21 @@ smt_resultt bmct::multi_property_check(
     smt_resultt solver_result = run_decision_procedure(*solver_ptr, local_eq);
     fine_timet solve_stop = current_time();
 
+    // A reported check's answer is information about the program, not a
+    // verdict on it, so it gets no trace, witness or verdict (#10875).
+    if (!claim_class.empty())
+    {
+      property_locationt loc = claim_ploc;
+      loc.property_class = claim_class;
+      goto_functionst::reported_verdicts.record(
+        claim.claim_key,
+        solver_result == P_SATISFIABLE     ? property_verdictt::Failed
+        : solver_result == P_UNSATISFIABLE ? property_verdictt::Passed
+                                           : property_verdictt::Unknown,
+        loc);
+      return;
+    }
+
     dump_claim_fingerprint(
       fingerprint_dump,
       local_eq.SSA_steps,
@@ -3295,7 +3720,7 @@ smt_resultt bmct::multi_property_check(
                        "invariant, requires clause, or upstream assume"
                      : "");
       else if (solver_result == P_SATISFIABLE)
-        record_satisfiable_claim(claim, claim_ploc, is, local_eq);
+        record_satisfiable_claim(claim, claim_ploc, is, local_eq, *solver_ptr);
       else
       {
         // No answer at all. A coverage run suppresses the verdict that would
@@ -3328,6 +3753,14 @@ smt_resultt bmct::multi_property_check(
       // exploration depends on the claim — so it is listed separately from
       // the reasons the percentages may be lower bounds.
       note_cov_suppressed_violation(claim.claim_cstr);
+    }
+
+    // Count only actual decisions, before counterexample generation can fail.
+    // Separate atomic increments keep the signal-handler snapshot monotonic.
+    if (solver_result == P_SATISFIABLE || solver_result == P_UNSATISFIABLE)
+    {
+      decided_claims.fetch_add(1, std::memory_order_relaxed);
+      goto_coveraget::live_decided.fetch_add(1, std::memory_order_relaxed);
     }
 
     solver_stats.total_time_ms.fetch_add(solve_stop - solve_start);
@@ -3440,7 +3873,7 @@ smt_resultt bmct::multi_property_check(
         // (only when --all-witnesses is set, i.e. enumerate==true).
         // The legacy single-witness renderer does not use them.
         if (enumerate)
-          w.nondet_inputs = collect_nondet_values(local_eq, *solver_ptr);
+          w.nondet_inputs = collect_enumeration_inputs(local_eq, *solver_ptr);
         w.ce_index = ce_counter++;
 
         const std::string witness_id =
@@ -3470,7 +3903,7 @@ smt_resultt bmct::multi_property_check(
             options, ns, w.trace, tag_artifact(graphml_path));
         if (want_yaml)
           violation_yaml_goto_trace(
-            options, ns, w.trace, tag_artifact(yaml_path));
+            options, ns, w.trace, program, tag_artifact(yaml_path));
         if (want_testcase)
           generate_testcase(
             "testcase-" + witness_id + ".xml", local_eq, *solver_ptr);
@@ -3547,6 +3980,9 @@ smt_resultt bmct::multi_property_check(
           reached_claims.emplace(claim_sig);
         else
           reached_claims.emplace(claim.claim_key);
+        if (is_branch_cov)
+          record_covered_branch(
+            claim.claim_msg, claim.claim_loc, reached_claims.size());
       }
 
       // for verbose output of cond coverage
@@ -3601,49 +4037,71 @@ smt_resultt bmct::multi_property_check(
       }
   };
 
-  // PARALLEL
-  if (options.get_bool_option("parallel-solving"))
-  {
-    /* NOTE: I would love to use std::for_each here, but it is not giving
-     * the result I would expect. My guess is either compiler version
-     * or some magic flag that we are not using.
-     *
-     * Nevertheless, we can achieve the same results by just creating
-     * threads.
-     */
+  // report_coverage runs after this loop, so an exception escaping a job
+  // (most often std::bad_alloc) would otherwise discard every claim already
+  // decided. Report what was decided, marked partial, then rethrow so the
+  // control flow downstream is unchanged.
+  auto emit_partial = [&](const std::string &reason) {
+    report_partial_coverage(
+      options,
+      reached_claims,
+      reached_mul_claims,
+      pytest_gen,
+      ctest_gen,
+      reason,
+      decided_claims.load(),
+      remaining_claims);
+  };
+  run_with_partial_coverage_report(
+    [&] {
+      // PARALLEL
+      if (options.get_bool_option("parallel-solving"))
+      {
+        /* NOTE: I would love to use std::for_each here, but it is not giving
+         * the result I would expect. My guess is either compiler version
+         * or some magic flag that we are not using.
+         *
+         * Nevertheless, we can achieve the same results by just creating
+         * threads.
+         */
 
-    // TODO: Running everything in parallel might be a bad idea.
-    //       Should we also add a thread pool?
-    std::vector<std::thread> parallel_jobs;
-    for (const auto &i : jobs)
-      parallel_jobs.push_back(
-        std::thread(
-          [&](const size_t &n) {
-            run_job_guarded(
-              job_function, n, result_mutex, final_result, report_incomplete);
-          },
-          i));
+        // TODO: Running everything in parallel might be a bad idea.
+        //       Should we also add a thread pool?
+        threads_scope scope;
+        std::vector<std::thread> parallel_jobs;
+        for (const auto &i : jobs)
+          parallel_jobs.push_back(
+            std::thread(
+              [&](const size_t &n) {
+                run_job_guarded(
+                  job_function,
+                  n,
+                  result_mutex,
+                  final_result,
+                  report_incomplete);
+              },
+              i));
 
-    // Main driver
-    for (auto &t : parallel_jobs)
-    {
-      t.join();
-    }
-    // We could remove joined jobs from the parallel_jobs vector.
-    // However, its probably not worth for small vectors.
-  }
-  // SEQUENTIAL
-  else
-    std::for_each(std::begin(jobs), std::end(jobs), job_function);
+        // Main driver
+        for (auto &t : parallel_jobs)
+        {
+          t.join();
+        }
+        // We could remove joined jobs from the parallel_jobs vector.
+        // However, its probably not worth for small vectors.
+      }
+      // SEQUENTIAL
+      else
+        std::for_each(std::begin(jobs), std::end(jobs), job_function);
+    },
+    emit_partial);
 
   // A warm run solves nothing, so without this the report shows no solver
   // activity at all and gives no sign of where the verdicts came from.
   log_proof_cache_summary(proof_cache.get());
 
   // For coverage with fixed bound unwinding
-  if (
-    bs && !fc && !is && !options.get_bool_option("k-induction") &&
-    !options.get_bool_option("incremental-bmc"))
+  if (reports_bounded_coverage(options))
     report_coverage(
       options, reached_claims, reached_mul_claims, pytest_gen, ctest_gen);
 
@@ -3681,18 +4139,25 @@ void bmct::seed_property_verdicts(const symex_target_equationt &eq) const
       continue;
 
     const std::string description = id2string(step.comment);
-    goto_functionst::property_verdicts.record(
+    const property_locationt loc =
+      classified_location(options, *step.source.pc, description);
+    verdict_table(loc).record(
       property_key(*step.source.pc, description),
       property_verdictt::NotChecked,
-      property_location(*step.source.pc, description));
+      loc);
   }
 
-  if (options.get_bool_option("report-unreached-claims"))
+  // A reported check symex never raised is unreachable, which is the answer
+  // its class asks for, so it is listed whether or not the others are.
+  if (
+    options.get_bool_option("report-unreached-claims") ||
+    !options.get_option("report-property-class").empty())
     seed_unreached_claims(eq);
 }
 
 void bmct::seed_unreached_claims(const symex_target_equationt &eq) const
 {
+  const bool every_claim = options.get_bool_option("report-unreached-claims");
   std::unordered_set<const goto_programt::instructiont *> reached;
   for (const auto &step : eq.SSA_steps)
     if (step.is_assert())
@@ -3704,10 +4169,14 @@ void bmct::seed_unreached_claims(const symex_target_equationt &eq) const
       {
         const std::string description =
           goto_symext::assertion_message(ns, instruction);
-        goto_functionst::property_verdicts.record(
+        const property_locationt loc =
+          classified_location(options, instruction, description);
+        if (loc.property_class.empty() && !every_claim)
+          continue;
+        verdict_table(loc).record(
           property_key(instruction, description),
           property_verdictt::Passed,
-          property_location(instruction, description),
+          loc,
           unreached_claim_note);
       }
 }
@@ -3845,14 +4314,22 @@ void bmct::report_coverage_goal_verdicts(
   log_result("{}", oss.str());
 }
 
+static const char *verdict_label_of(const property_rowt &row)
+{
+  return verdict_label(row.verdict);
+}
+
 static void print_property_rows(
   const std::vector<property_rowt> &rows,
   const property_countst &counts,
-  bool is_color)
+  bool is_color,
+  const char *heading = "Results:",
+  const char *(*label_of)(const property_rowt &) = verdict_label_of,
+  size_t label_width = 11)
 {
   const std::string RESET = is_color ? "\033[0m" : "";
 
-  log_result("\n** Results:");
+  log_result("\n** {}", heading);
 
   std::string group;
   for (const auto &row : rows)
@@ -3872,9 +4349,10 @@ static void print_property_rows(
     }
 
     log_result(
-      "  {}{:<11}{}  {:<{}}  line {:>{}}  {}{}",
+      "  {}{:<{}}{}  {:<{}}  line {:>{}}  {}{}",
       color,
-      verdict_label(row.verdict),
+      label_of(row),
+      label_width,
       RESET,
       "[" + row.id + "]",
       counts.id_width,
@@ -3969,6 +4447,82 @@ void report_k_step_property_table(
 
   if (goto_functionst::property_verdicts.is_incomplete())
     print_partial_report_note();
+}
+
+bool bmct::search_stopped_short() const
+{
+  if (report_incomplete || saw_bounded_loop_truncation)
+    return true;
+  for (const auto &[key, result] :
+       goto_functionst::property_verdicts.snapshot())
+    if (
+      result.verdict != property_verdictt::Passed &&
+      result.loc.description.find("unwinding assertion") != std::string::npos)
+      return true;
+  return false;
+}
+
+/// What a reported check's verdict says (#10875): Failed means its assertion
+/// can be violated, so a reachability check is reachable and a cover is
+/// satisfiable.
+static const char *reported_label(const property_rowt &row)
+{
+  const bool cover = row.property_class == "cover";
+  switch (row.verdict)
+  {
+  case property_verdictt::Failed:
+    return cover ? "SATISFIED" : "REACHABLE";
+  case property_verdictt::Passed:
+    return cover ? "UNSATISFIABLE" : "UNREACHABLE";
+  case property_verdictt::NotChecked:
+  case property_verdictt::Unknown:
+    break;
+  }
+  return "UNDECIDED";
+}
+
+void bmct::report_reported_properties() const
+{
+  std::map<std::string, property_resultt> verdicts =
+    goto_functionst::reported_verdicts.snapshot();
+  if (verdicts.empty())
+    return;
+
+  // Unreachable or unsatisfiable is a claim about every path, which a run that
+  // stopped short or cut a loop at its bound has not explored.
+  if (search_stopped_short())
+    for (auto &[key, result] : verdicts)
+      if (result.verdict == property_verdictt::Passed)
+      {
+        result.verdict = property_verdictt::Unknown;
+        result.note = "not every path was explored";
+      }
+
+  // Kani names every check, so no two reported rows read alike and need
+  // their conditions to tell them apart.
+  const std::vector<property_rowt> rows =
+    build_property_rows(verdicts, library_files);
+  // Uncolored: the verdict colors would paint a reachable check as a failure.
+  print_property_rows(
+    rows,
+    count_properties(rows),
+    false,
+    "Reported apart from the verdict:",
+    reported_label,
+    13);
+
+  std::map<std::string, size_t> tally;
+  for (const auto &row : rows)
+    ++tally[reported_label(row)];
+  std::ostringstream oss;
+  oss << "\n** " << rows.size() << " reported:";
+  const char *separator = " ";
+  for (const auto &[label, count] : tally)
+  {
+    oss << separator << count << " " << label;
+    separator = ", ";
+  }
+  log_result("{}", oss.str());
 }
 
 void bmct::report_property_verdicts(smt_resultt res) const

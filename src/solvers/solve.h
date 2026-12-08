@@ -46,4 +46,7 @@ create_solver(const namespacet &ns, const optionst &options);
 /// will choose from whatever is built in at solver-creation time).
 void check_solver_availability(const optionst &options);
 
+/// Whether \p name is a solver backend built into this binary.
+bool solver_built_in(const std::string &name);
+
 #endif

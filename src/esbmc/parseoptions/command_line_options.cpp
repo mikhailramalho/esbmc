@@ -25,6 +25,7 @@ extern "C"
 #include <util/base/cwe_mapping.h>
 #include <solvers/smt_result.h>
 #include <solvers/solve.h>
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <clang-c-frontend/clang_c_language.h>
@@ -95,6 +96,80 @@ extern "C"
 #define BT_BUF_SIZE 256
 
 #ifndef _WIN32
+// "Data even on UNKNOWN": a run killed mid-solve never reaches
+// report_coverage, so the handlers below emit the partial coverage summary
+// first. Async-signal-safe: atomic loads, a stack buffer and write(2) only.
+namespace
+{
+struct sigbuf
+{
+  char buf[512];
+  size_t n = 0;
+  void put(const char *s)
+  {
+    while (*s && n < sizeof(buf))
+      buf[n++] = *s++;
+  }
+  void put_uint(size_t v)
+  {
+    char tmp[24];
+    size_t t = 0;
+    do
+    {
+      tmp[t++] = static_cast<char>('0' + v % 10);
+      v /= 10;
+    } while (v && t < sizeof(tmp));
+    while (t && n < sizeof(buf))
+      buf[n++] = tmp[--t];
+  }
+  void flush()
+  {
+    signal_safe_write(STDOUT_FILENO, buf, n);
+    n = 0;
+  }
+};
+
+void emit_coverage_on_signal()
+{
+  if (!goto_coveraget::branch_cov_active.load(std::memory_order_relaxed))
+    return;
+  const size_t total =
+    goto_coveraget::total_branch_atomic.load(std::memory_order_relaxed);
+  if (total == 0)
+    return;
+  // Covered-set runs count |all_claims ∩ (covered_set ∪ reached)|; default
+  // runs count reached_claims. Both are re-synced at every report_coverage,
+  // so this is exact after the first report and a lower bound before it.
+  size_t reached =
+    goto_coveraget::covered_set_mode.load(std::memory_order_relaxed)
+      ? goto_coveraget::covered_run.load(std::memory_order_relaxed)
+      : goto_coveraget::live_reached.load(std::memory_order_relaxed);
+  if (reached > total) // the numerator can never exceed the universe
+    reached = total;
+
+  // Same shape as report_coverage's branch block, so stdout consumers parse
+  // a killed run and a concluded one identically.
+  sigbuf b;
+  b.put("\n[Coverage]\nBranches : ");
+  b.put_uint(total);
+  b.put("\nReached : ");
+  b.put_uint(reached);
+  b.put("\nBranch Coverage: ");
+  b.put_uint(reached * 100 / total);
+  b.put("% (partial: run terminated before verification concluded)\n");
+  b.flush();
+}
+} // namespace
+
+// External bounders (the regression harness, timeout(1), CI runners) kill
+// with SIGTERM or SIGINT rather than ESBMC's own SIGALRM. Emit the partial
+// coverage in the grace window before SIGKILL, then shut down as usual.
+void term_handler(int sig)
+{
+  emit_coverage_on_signal();
+  signal_catcher(sig);
+}
+
 // Runs on SIGALRM, on whatever the main thread was doing — quite possibly
 // inside malloc holding the arena lock, which is why every call here is from
 // POSIX's async-signal-safe set (#6201). has_violation() is an atomic load.
@@ -103,6 +178,7 @@ void timeout_handler(int)
   static const char timed_out[] = "ERROR: Timed out\n";
   static const char failed[] = "VERIFICATION FAILED\n";
 
+  emit_coverage_on_signal();
   signal_safe_write(STDERR_FILENO, timed_out, sizeof(timed_out) - 1);
   // Under --multi-property the run keeps exploring interleavings after a
   // violation, to reach the properties only later schedules touch. A timeout
@@ -378,6 +454,65 @@ set_loop_invariant_options(const cmdlinet &cmdline, optionst &options)
     options.set_option("check-vacuity", true);
 }
 
+// A reported class is solved claim by claim and kept out of the verdict. The
+// coverage modes and --ltl keep tables of their own, which these claims would
+// bypass; run_chosen_strategy refuses the strategies once they are resolved.
+static void
+set_report_property_class_options(const cmdlinet &cmdline, optionst &options)
+{
+  if (!cmdline.isset("report-property-class"))
+    return;
+
+  const std::list<std::string> ignored =
+    cmdline.isset("ignore-property-class")
+      ? cmdline.get_values("ignore-property-class")
+      : std::list<std::string>();
+  for (const std::string &cls : cmdline.get_values("report-property-class"))
+  {
+    if (cls != "reachability_check" && cls != "cover")
+    {
+      log_error(
+        "--report-property-class takes reachability_check or cover, not "
+        "'{}'",
+        cls);
+      exit(1);
+    }
+    if (std::find(ignored.begin(), ignored.end(), cls) != ignored.end())
+    {
+      log_error("{} is both ignored and reported", cls);
+      exit(1);
+    }
+  }
+
+  static const char *const incompatible[] = {
+    "k-induction-parallel",
+    "forward-condition",
+    "inductive-step",
+    "ltl",
+    "assertion-coverage",
+    "assertion-coverage-claims",
+    "condition-coverage",
+    "condition-coverage-claims",
+    "condition-coverage-rm",
+    "condition-coverage-claims-rm",
+    "branch-coverage",
+    "branch-coverage-claims",
+    "branch-function-coverage",
+    "branch-function-coverage-claims",
+    "k-path-coverage",
+    "k-path-coverage-claims",
+    "dead-code-check"};
+  for (const char *option : incompatible)
+    if (cmdline.isset(option))
+    {
+      log_error("--report-property-class does not support --{}", option);
+      exit(1);
+    }
+
+  options.set_option("base-case", true);
+  options.set_option("multi-property", true);
+}
+
 // This method creates a set of options based on the CMD arguments passed to
 // ESBMC. Also, it sets some options that are used across various
 // ESBMC stages but which are not available via CMD.
@@ -485,7 +620,7 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
     log_error(
       "Please specify --base-k-step >= 1: a base case of k = 0 sets "
       "--unwind 0, which ESBMC treats as unlimited unwinding.");
-    abort();
+    exit(1);
   }
 
   // check the user's parameters to run incremental verification
@@ -506,7 +641,7 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
         "--k-step ({}) must be smaller than --max-k-step ({}).",
         k_step_inc,
         max_k_step);
-      abort();
+      exit(1);
     }
 
     if (k_step_base >= max_k_step)
@@ -515,7 +650,7 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
         "--base-k-step ({}) must be smaller than --max-k-step ({}).",
         k_step_base,
         max_k_step);
-      abort();
+      exit(1);
     }
   }
 
@@ -639,10 +774,6 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
     cmdline.isset("forward-condition") || cmdline.isset("inductive-step"))
     options.set_option("no-interval-symex-guard", true);
 
-  if (
-    cmdline.isset("overflow-check") || cmdline.isset("unsigned-overflow-check"))
-    options.set_option("disable-inductive-step", true);
-
   if (cmdline.isset("ub-shift-check"))
     options.set_option("ub-shift-check", true);
 
@@ -661,6 +792,14 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
     alarm(timeout);
 #endif
   }
+
+#ifndef _WIN32
+  // Unconditional (independent of --timeout, which external harnesses
+  // strip): emit partial branch coverage on external SIGTERM/SIGINT
+  // before the killer's SIGKILL. See term_handler.
+  signal(SIGTERM, term_handler);
+  signal(SIGINT, term_handler);
+#endif
 
   if (cmdline.isset("memlimit"))
   {
@@ -706,6 +845,8 @@ void esbmc_parseoptionst::get_command_line_options(optionst &options)
 #endif
 
   install_verbose_crash_handler(cmdline);
+
+  set_report_property_class_options(cmdline, options);
 
   // parallel solving activates "--multi-property"
   if (cmdline.isset("parallel-solving"))

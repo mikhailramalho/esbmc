@@ -2,6 +2,13 @@
 # canonical ENABLE_<solver> flag so the suite still builds when the user
 # disables a solver.
 
+new_unit_test(solver_unsat_assumptions_test
+              "solver_unsat_assumptions.test.cpp"
+              "solvers;util_esbmc;filesystem;bigint")
+# solver_config.h says which backends this build has.
+target_include_directories(solver_unsat_assumptions_test
+  PRIVATE ${CMAKE_BINARY_DIR}/src/solvers)
+
 if(ENABLE_Z3)
   # Link against the `solvers` interface lib (pulls in solve + smt + prop)
   # plus solvercamada (the static lib carrying camada_conv.cpp which hosts
@@ -20,6 +27,9 @@ endif()
 # Solving under assumptions, which the transition-system BMC engine keys its
 # queries on. Every camada backend answers them, so whichever is built serves.
 new_unit_test(solver_assumptions_test "solver_assumptions.test.cpp"
+              "solvers;util_esbmc;filesystem;bigint")
+
+new_unit_test(int_to_ptr_push_pop_test "int_to_ptr_push_pop.test.cpp"
               "solvers;util_esbmc;filesystem;bigint")
 
 # The array and tuple flatteners went with fp_convt: camada encodes both

@@ -235,9 +235,9 @@ std::string wrap_smtlib_dump(std::string smt_formula)
  * Logic is left empty here: only the backends that name one (MathSAT, Yices,
  * SMT-LIB) set it, and they do so from pick_logic() at their own call site.
  *
- * UseUnsatAssumptions stays false (the v0.18 default): ESBMC never calls
- * getUnsatAssumptions(), and producing cores costs solve time on every check
- * in the backends that must track assumption participation. */
+ * UseUnsatAssumptions follows smt-unsat-assumptions, which only IC3/PDR sets:
+ * producing cores costs solve time on every check in the backends that must
+ * track assumption participation. */
 camada::SolverConfig pick_solver_config(const optionst &options)
 {
   camada::SolverConfig config;
@@ -251,6 +251,7 @@ camada::SolverConfig pick_solver_config(const optionst &options)
   config.Tuples = options.get_bool_option("force-camada-tuple")
                     ? camada::TupleEncoding::Camada
                     : camada::TupleEncoding::Native;
+  config.UseUnsatAssumptions = options.get_bool_option("smt-unsat-assumptions");
   return config;
 }
 
@@ -601,6 +602,23 @@ smt_resultt smt_solver_baset::dec_solve_assuming(const ast_vec &assumptions)
   return to_smt_result(solver->checkSatAssuming(assumptions), *solver);
 }
 
+bool smt_solver_baset::is_unsat_assumption(smt_astt a)
+{
+  const auto core = solver->getUnsatAssumptions();
+  if (!core)
+  {
+    log_error(
+      "{} cannot report unsat assumptions: {}",
+      solver_text(),
+      core.error().Message);
+    abort();
+  }
+  return std::any_of(
+    core.value().begin(), core.value().end(), [&a](const smt_astt &used) {
+      return *used == *a;
+    });
+}
+
 /* The one-shot solver answers with a verdict and then exits, so it cannot
  * serve (get-value): a satisfiable formula needs the parallel local model
  * solver to build a counterexample. Camada reports both verdicts and the
@@ -708,6 +726,14 @@ smt_resultt smt_solver_baset::oneshot_dec_solve()
 
 void smt_solver_baset::assert_ast(smt_astt a)
 {
+  if (!is_nil_expr(reading_model))
+  {
+    log_error(
+      "Reading the model value of\n{}\nasserted a constraint, which discards "
+      "the model",
+      reading_model->pretty());
+    abort();
+  }
   solver->addConstraint(a);
 }
 
@@ -923,9 +949,40 @@ smt_astt smt_solver_baset::mk_or(smt_astt a, smt_astt b)
 {
   return solver->mkOr(a, b);
 }
+smt_astt smt_solver_baset::mk_and(smt_astt a, smt_astt b)
+{
+  return solver->mkAnd(a, b);
+}
 smt_astt smt_solver_baset::mk_not(smt_astt a)
 {
   return solver->mkNot(a);
+}
+smt_astt smt_solver_baset::mk_ite(smt_astt cond, smt_astt t, smt_astt f)
+{
+  return solver->mkIte(cond, t, f);
+}
+smt_astt smt_solver_baset::mk_bvadd(smt_astt a, smt_astt b)
+{
+  return solver->mkBVAdd(a, b);
+}
+smt_astt smt_solver_baset::mk_bvshl(smt_astt a, smt_astt b)
+{
+  return solver->mkBVShl(a, b);
+}
+smt_astt smt_solver_baset::mk_bvlshr(smt_astt a, smt_astt b)
+{
+  return solver->mkBVLshr(a, b);
+}
+smt_astt smt_solver_baset::mk_bvslt(smt_astt a, smt_astt b)
+{
+  return solver->mkBVSlt(a, b);
+}
+smt_astt smt_solver_baset::make_n_ary_or(const ast_vec &v)
+{
+  smt_astt result = solver->mkBool(false);
+  for (smt_astt a : v)
+    result = solver->mkOr(result, a);
+  return result;
 }
 smt_astt smt_solver_baset::mk_lt(smt_astt a, smt_astt b)
 {

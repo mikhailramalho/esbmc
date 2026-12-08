@@ -8,6 +8,7 @@ add_library(symex
   engine/symex_stack.cpp
   engine/symex_valid_object.cpp
   engine/dynamic_allocation.cpp
+  engine/split_structs.cpp
   engine/builtin_functions/memory_alloc.cpp
   engine/builtin_functions/io.cpp
   engine/builtin_functions/cpp_memory.cpp
@@ -16,6 +17,7 @@ add_library(symex
   engine/builtin_functions/memory_ops.cpp
   engine/builtin_functions/object_size.cpp
   engine/builtin_functions/run_builtin.cpp
+  engine/builtin_functions/bounded_math.cpp
   engine/builtin_functions/python_builtins.cpp
   engine/builtin_functions/misc.cpp
   engine/builtin_functions/witness.cpp

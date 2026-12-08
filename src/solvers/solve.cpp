@@ -168,6 +168,12 @@ const backendt &pick_solver(const optionst &options)
 }
 } // namespace
 
+bool solver_built_in(const std::string &name)
+{
+  const backendt *b = find_backend(name);
+  return b && b->built_in;
+}
+
 void check_solver_availability(const optionst &options)
 {
   /* Without an explicit choice, pick_solver() selects from whatever is built

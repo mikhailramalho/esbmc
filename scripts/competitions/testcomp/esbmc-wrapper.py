@@ -536,7 +536,7 @@ esbmc_path = "./esbmc "
 # __builtin_unreachable as a no-op, emits physical line numbers for witnesses,
 # and avoids malloc/free in the fopen/fclose models.
 esbmc_dargs = "--sv-comp --no-div-by-zero-check --force-malloc-success --state-hashing "
-esbmc_dargs += "--no-align-check --k-step 5 --floatbv --unlimited-k-steps "
+esbmc_dargs += "--no-align-check --k-step 5 --unlimited-k-steps "
 esbmc_dargs += "--context-bound 2 "
 
 

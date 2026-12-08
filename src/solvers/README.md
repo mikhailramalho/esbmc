@@ -118,7 +118,8 @@ later asks for a verdict.  The sequence of calls is:
     smt_convt::assert_expr(expr2tc)
         └─> convert_ast(expr2tc)              // defined in smt_conv.cpp
                 └─> mk_* family               // your overrides build native terms
-        └─> assert_ast(smt_astt)              // your override hands term to solver
+        └─> assert_ast(smt_astt)
+                └─> assert_ast_in_solver      // your override hands term to solver
 
     ... repeat for every SSA assertion ...
 

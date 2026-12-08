@@ -265,7 +265,10 @@ public:
    *  @param expr Expression that we're asserting is true.
    *  @param msg Textual message explaining this assertion.
    */
-  void claim(const expr2tc &expr, const std::string &msg) override;
+  void claim(
+    const expr2tc &expr,
+    const std::string &msg,
+    bool user_assertion = false) override;
 
   /**
    *  Perform a jump across GOTO code.
@@ -397,6 +400,8 @@ public:
    */
   bool check_if_ileaves_blocked();
 
+  void guard_by_interleaving(expr2tc &expr) const override;
+
   /**
    *  True iff every thread in this schedule has reached a terminal state,
    *  i.e. has either ended or has an empty call stack. This is the precondition
@@ -490,12 +495,15 @@ public:
    *  an address-taken local count as shared: copying a pointer to it accesses
    *  nothing. Intrinsics that read through a pointer argument are keyed where
    *  symex dispatches them.
+   *  @param all_shared When non-null, receives every shared object the pointer
+   *  may reach; the result is still the first of them.
    */
   expr2tc resolve_pointer_target(
     const namespacet &ns,
     const expr2tc &ptr,
     bool &to_global,
-    bool through_deref);
+    bool through_deref,
+    std::vector<expr2tc> *all_shared = nullptr);
 
   /**
    *  Record what a dereference reaches when the pointer it goes through is not
@@ -686,6 +694,9 @@ public:
   /** Identifying number for this execution state. Used to distinguish runs
    *  in --schedule mode. */
   unsigned int node_id;
+  /** --schedule only: the free guard symbol of this interleaving's node,
+   *  nil otherwise. */
+  expr2tc interleaving_guard;
   /** True if the guard on this interleaving becomes false.
    *  Means that there is no path from here on where any assertion may
    *  become satisfiable. */
@@ -847,7 +858,10 @@ public:
   schedule_execution_statet(const schedule_execution_statet &ref) = default;
   std::shared_ptr<execution_statet> clone() const override;
   ~schedule_execution_statet() override;
-  void claim(const expr2tc &expr, const std::string &msg) override;
+  void claim(
+    const expr2tc &expr,
+    const std::string &msg,
+    bool user_assertion = false) override;
   void note_bounded_loop_truncation() override
   {
     goto_symext::note_bounded_loop_truncation();

@@ -6,6 +6,7 @@
 #include <goto-programs/abstract-interpretation/interval_domain.h>
 #include <goto-symex/state/goto_symex_state.h>
 #include <goto-symex/equation/symex_target.h>
+#include <functional>
 #include <map>
 #include <optional>
 #include <pointer-analysis/dereference.h>
@@ -295,6 +296,7 @@ protected:
   void
   symex_witness_function_return(expr2tc ret_val, const irep_idt &call_line);
   bool symex_witness_function_enter(const irep_idt &call_line);
+  void symex_witness_main_return();
   void symex_witness_branching(
     const expr2tc &old_guard,
     const expr2tc &new_guard,
@@ -302,7 +304,23 @@ protected:
     bool &new_guard_true,
     bool &new_guard_false,
     const goto_programt::instructiont &instruction);
-  void symex_witness_assert(expr2tc &new_expr, const std::string &msg);
+  void symex_witness_assert(
+    expr2tc &new_expr,
+    const std::string &msg,
+    bool user_assertion);
+  const std::vector<size_t> &
+  witness_segments_at(waypoint::Type type, const irep_idt &line) const;
+  expr2tc witness_segment_guard(size_t segment, const expr2tc &position);
+  expr2tc witness_position() const;
+  expr2tc witness_target_guard(
+    const locationt &loc,
+    const expr2tc &position,
+    bool return_statement = false);
+  expr2tc witness_assert_target_guard(
+    const std::string &msg,
+    bool application_assertion,
+    const expr2tc &position);
+  void advance_witness_position(size_t segment, const expr2tc &position);
 
   /**
    *  Interpret an OTHER instruction.
@@ -386,7 +404,10 @@ protected:
    *  @param expr Expression that must always be true.
    *  @param msg Textual message explaining assertion.
    */
-  virtual void claim(const expr2tc &expr, const std::string &msg);
+  virtual void claim(
+    const expr2tc &expr,
+    const std::string &msg,
+    bool user_assertion = false);
 
   /**
    *  Record a verdict for the claim being symbolically executed.
@@ -588,6 +609,10 @@ protected:
    */
   virtual void symex_function_call_code(const expr2tc &call);
 
+  /** Assign a fresh nondet value to @p ret, the result of a call that symex
+   *  skips; a nil @p ret is left alone. */
+  void assign_nondet_call_result(const expr2tc &ret);
+
   /**
    *  Model a call to a "__ESBMC_uninterpreted_*" or "__CPROVER_uninterpreted_*"
    *  function as a genuine uninterpreted function: assign the return an
@@ -665,6 +690,16 @@ protected:
    */
   bool
   run_builtin(const code_function_call2t &call, const std::string &symname);
+
+  /** __builtin_bounded_<function>(a, b) of a binary bounded function. */
+  void symex_bounded_binary_math(
+    const code_function_call2t &call,
+    const std::string &function);
+  /** __builtin_bounded_<function>(x, exact): the bounded result of a
+   *  transcendental function, from util/arith/transcendental.h. */
+  void symex_bounded_math(
+    const code_function_call2t &call,
+    const std::string &function);
 
   /** Perform yield; forces a context switch point. */
   void intrinsic_yield(reachability_treet &arg);
@@ -862,12 +897,22 @@ protected:
     const code_function_call2t &func_call,
     reachability_treet &art);
 
+  /** The __builtin_object_size of `ptr` for one constant `type_value`, given
+   * `deref`, the INTERNAL dereference of `ptr` that filled
+   * internal_deref_items. */
+  expr2tc
+  object_size_of_type(const expr2tc &ptr, const expr2tc &deref, int type_value);
+
   /* Handles dereferencing between threads and is used only in data race checks.
    * **/
   void replace_races_check(expr2tc &expr);
 
   void simplify_python_builtins(expr2tc &expr);
   void reject_untyped_isinstance(const expr2tc &value);
+  expr2tc
+  isinstance_subject_of(const isinstance2t &obj, bool *beside_null = nullptr);
+  void guard_isinstance_beside_null(expr2tc &expr);
+  void split_isinstance_over_objects(expr2tc &expr);
 
   void volatile_check(expr2tc &expr);
 
@@ -1106,10 +1151,12 @@ protected:
    */
   void replace_dynamic_allocation(expr2tc &expr);
 
-  /// The object \p ptr addresses, resolved through the value set, or nil.
-  expr2tc value_set_object(const expr2tc &ptr);
-  /// The named object \p ptr addresses, resolved through the value set, or nil.
-  expr2tc value_set_named_object(const expr2tc &ptr);
+  std::vector<expr2tc> value_set_objects(const expr2tc &ptr, bool &complete);
+  expr2tc named_object(const expr2tc &base) const;
+  bool resolve_by_value_set(
+    expr2tc &expr,
+    const expr2tc &ptr,
+    const std::function<expr2tc(const expr2tc &)> &resolve);
   bool resolve_valid_object_by_value_set(expr2tc &expr, const expr2tc &obj_ref);
   bool resolve_dynamic_size_by_value_set(expr2tc &expr);
   void replace_valid_object(expr2tc &expr);
@@ -1202,7 +1249,8 @@ protected:
     expr2tc &rhs,
     expr2tc &full_rhs,
     guard2tc &guard,
-    const bool hidden);
+    const bool hidden,
+    const bool full_rhs_after_write = false);
 
   /**
    *  Perform assignment to a structure.
@@ -1227,6 +1275,56 @@ protected:
     const expr2tc &full_lhs,
     expr2tc &rhs,
     expr2tc &full_rhs,
+    guard2tc &guard,
+    const bool hidden);
+
+  /** Give every local of @p goto_function, and each field of a split one, a
+   *  fresh L1 instance in @p frame. */
+  void give_locals_fresh_instances(
+    const goto_functiont &goto_function,
+    goto_symex_statet::framet &frame) const;
+
+  /** Make the L1 local @p l1_sym of @p type live in the current frame, with
+   *  a fresh L2 value if it had one before. */
+  void declare_l1(expr2tc l1_sym, const type2tc &type, bool reused);
+
+  /** The field symbols of @p name under --field-sensitive-ssa, or null when
+   *  symex keeps it whole. */
+  const std::vector<expr2tc> *split_fields(const irep_idt &name) const;
+
+  /** @p e with each split struct object replaced by its fields. */
+  expr2tc split_rewrite(const expr2tc &e) const;
+
+  void split_rewrite_operands(std::vector<expr2tc> &operands) const;
+
+  /** split_rewrite(@p e), except that a whole read of a split object one of
+   *  whose fields holds an opaque L2 name, into a @p dest that is not split,
+   *  is first assigned to the object's own symbol and read through it, as it
+   *  is without the flag (#7521). A return passes no @p dest. */
+  expr2tc split_read(const expr2tc &e, const expr2tc &dest = expr2tc());
+
+  /** The base object of @p lhs, or of @p target, the source form of
+   *  @p lhs, when that names a split object as a whole. */
+  expr2tc assigned_object(const expr2tc &lhs, const expr2tc &target) const;
+
+  /** Whether @p target names a split object as a whole. */
+  bool is_split_whole(const expr2tc &target) const;
+
+  /** Assign @p rhs to @p original_lhs through @p lhs, its split form. */
+  void symex_assign_target(
+    const expr2tc &lhs,
+    const expr2tc &original_lhs,
+    expr2tc &rhs,
+    guard2tc &guard,
+    const bool hidden);
+
+  /** Assign @p rhs to the split object @p full_lhs, whose fields @p lhs
+   *  holds, as one field step per member. Every step but the last is hidden;
+   *  the last prints the whole struct, as an unsplit assignment would. */
+  void symex_assign_split(
+    const expr2tc &lhs,
+    const expr2tc &full_lhs,
+    expr2tc &rhs,
     guard2tc &guard,
     const bool hidden);
 
@@ -1357,6 +1455,58 @@ protected:
     const bool hidden);
 
   /**
+   *  Assign to an "if" whose arms write members of one struct \p base as a
+   *  single assignment to \p base, instead of one guarded whole-struct
+   *  assignment per arm (#9785). Arms that do not write a member of \p base
+   *  are assigned as usual.
+   */
+  void symex_assign_member_arms(
+    const expr2tc &lhs,
+    const expr2tc &base,
+    const expr2tc &full_lhs,
+    expr2tc &rhs,
+    expr2tc &full_rhs,
+    guard2tc &guard,
+    const bool hidden);
+
+  /** A store to a member of the struct symex_assign_member_arms is merging,
+   *  recorded by symex_assign_member instead of assigned. \p path names the
+   *  struct members leading from that struct to \p member. */
+  struct member_store
+  {
+    expr2tc member;
+    std::vector<irep_idt> path;
+    expr2tc guard;
+    expr2tc value;
+  };
+
+  struct member_store_collector
+  {
+    expr2tc base;
+    std::vector<member_store> stores;
+  };
+
+  /** Non-null while symex_assign_member_arms collects stores. */
+  member_store_collector *member_stores = nullptr;
+
+  /** Record the store of \p rhs to \p lhs under \p guard if \p lhs is reached
+   *  from the struct being merged through struct members only; otherwise
+   *  return false and record nothing. */
+  bool record_member_store(
+    const expr2tc &lhs,
+    const expr2tc &rhs,
+    const guard2tc &guard);
+
+  /** \p obj, a struct at \p path below the merged struct, rebuilt member by
+   *  member from \p stores. With \p guarded, each store applies under its
+   *  guard; otherwise \p stores belong to one arm and do not overlap. */
+  expr2tc merge_member_stores(
+    const expr2tc &obj,
+    const std::vector<irep_idt> &path,
+    const std::vector<member_store> &stores,
+    bool guarded) const;
+
+  /**
    *  Perform assignment to a byte extract.
    *  Results in a byte update of the relevant part of the lhs with the
    *  right hand side at the appropriate position. Currently a problem , as
@@ -1480,17 +1630,50 @@ protected:
     const type2tc &char_type,
     std::vector<expr2tc> &chars);
   /** The length of an unrenamed printf-family call's output whose constant
-   *  format holds only text and %d, %i, %u or %s conversions without flags,
-   *  width or precision, with its largest value in `max_len`; nil for any
-   *  other format. */
+   *  format holds only text and %s or integer conversions with at most the
+   *  '-' and '0' flags and a width, with its largest value in `max_len`; nil
+   *  for any other format. With `chars`, also the output's characters of
+   *  `char_type`, one per position up to `max_len`, when each is known. */
   expr2tc printf_output_length(
     const code_printf2t &call,
     size_t fmt_idx,
-    size_t &max_len);
+    size_t &max_len,
+    const type2tc &char_type = type2tc(),
+    std::vector<expr2tc> *chars = nullptr);
+  /** The length of the conversion in format `f` whose specification starts at
+   *  `i`, of the unrenamed `args[arg]`, advancing both past it and adding its
+   *  largest value to `max_len`; `chars` receives its characters when known.
+   *  Nil when it cannot be measured. */
+  expr2tc printf_field_length(
+    const std::string &f,
+    size_t &i,
+    const std::vector<expr2tc> &args,
+    size_t &arg,
+    size_t &max_len,
+    std::function<expr2tc(const expr2tc &)> &chars);
   /** The characters a %s conversion prints for the unrenamed char pointer
    *  `ptr`, adding its largest value to `max_len`; nil unless `ptr` resolves
-   *  to one byte array at a constant offset. */
-  expr2tc string_length(const expr2tc &ptr, size_t &max_len);
+   *  to one byte array at a constant offset. `chars`, when given, receives
+   *  the character at a position when `ptr` surely points there. */
+  expr2tc string_length(
+    const expr2tc &ptr,
+    size_t &max_len,
+    std::function<expr2tc(const expr2tc &)> *chars = nullptr);
+  /** Claim that the byte array the unrenamed char pointer `ptr` resolves to
+   *  holds a NUL at or after its offset; nothing unless it resolves to one
+   *  byte array at a constant offset. */
+  void claim_nul_terminated(const expr2tc &ptr);
+  /** Check the original operand `arg` of a %s or %p conversion: the read of
+   *  a %s string, plus the --printf-check claims; `reads_to_nul` is false
+   *  when a precision or length modifier changes what %s reads. */
+  void check_printf_pointer_arg(
+    printf_kindt kind,
+    char spec,
+    bool reads_to_nul,
+    const expr2tc &arg);
+  /** Check the read of a non-constant format string, the unrenamed operand
+   *  `fmt` (C11 7.21.6.1p2). */
+  void check_printf_format(const expr2tc &fmt);
   /** Store an unrenamed sprintf-family call's output and return the length
    *  that call returns: the stored length, or for printf, fprintf and dprintf
    *  with a used result, printf_output_length. Nil when unknown. */
@@ -1501,6 +1684,27 @@ protected:
   /** Assume a printf-family call's return value equals the length of its
    *  output, when both are known. */
   void assume_printf_length(const expr2tc &retval, const expr2tc &len);
+  /** Assume a printf-family call's return value lies in [lo, hi], or is -1
+   *  when `may_fail`. */
+  void assume_printf_range(
+    const expr2tc &retval,
+    const BigInt &lo,
+    const BigInt &hi,
+    bool may_fail);
+  /** Point an asprintf/vasprintf call's `strp` at a fresh heap buffer of
+   *  `retval` + 1 bytes, allocated only when `retval` is non-negative. When
+   *  the result is discarded (`retval` nil) the buffer is 1 byte. */
+  void symex_asprintf_buffer(const expr2tc &strp, const expr2tc &retval);
+  /** The arguments an unrenamed printf-family call formats: its operands
+   *  after the format, or for vsprintf and vsnprintf those
+   *  recover_va_list_args recovers, empty when it cannot. */
+  std::vector<expr2tc> printf_args(const code_printf2t &call, size_t fmt_idx);
+  /** Write through each %n operand `formatter` recorded the number of
+   *  characters output before it (C11 7.21.6.1p8). */
+  void assign_printf_percent_n(const printf_formattert &formatter);
+  /** Fold each char-array argument with a static initializer to a string
+   *  constant, which printf_formattert can measure. */
+  void fold_printf_char_arrays(std::list<expr2tc> &args);
   /** Run `formatter` over an unrenamed printf-family call; false when the
    *  format is not a constant. `constant_args` is set when every argument
    *  is a constant. */
@@ -1527,6 +1731,13 @@ protected:
     std::list<expr2tc> &out);
   /** Symbolic implementation of scanf and fscanf */
   void symex_input(const code_function_call2t &expr);
+  /** Havoc the bytes one scanf conversion writes through `operand`;
+   *  `store_bytes` is 0 for %s and %[. */
+  void symex_scanf_store(
+    const dereference_callbackt::internal_item &item,
+    const expr2tc &operand,
+    uint64_t store_bytes,
+    const guard2tc &stored);
   /** Symbolic implementation of va_arg */
   void symex_va_arg(
     const expr2tc &lhs,
@@ -1594,6 +1805,13 @@ protected:
    *  Incrementally check the assumption.
    */
   bool is_assume_false(const expr2tc &assumption);
+
+  /** Restrict an assumption or claim to the interleaving that emitted it.
+   *  --schedule puts every interleaving in one formula, so a step that is not
+   *  guarded this way constrains the claims of all of them (#10296). */
+  virtual void guard_by_interleaving(expr2tc &) const
+  {
+  }
 
   // Members
 
@@ -1807,11 +2025,34 @@ protected:
   /** Cached from --validate-violation-witness; checked on every
    * branch/intrinsic. */
   bool validate_witness;
+  expr2tc witness_cursor;
 
   /** Set of dereference state records; this field is used as a mailbox between
    *  the dereference code and the caller, who will inspect the contents after
    *  a call to dereference (in INTERNAL mode) completes. */
   std::list<dereference_callbackt::internal_item> internal_deref_items;
+
+  /** Fail an intrinsic's write to @p object, made when @p cond holds, if the
+   *  object is read-only, as valid_check does for a WRITE-mode dereference. */
+  void check_read_only_write(const expr2tc &object, const expr2tc &cond);
+
+  /** An object an intrinsic writes, and the condition under which it does. */
+  struct write_targett
+  {
+    expr2tc object;
+    guard2tc guard;
+  };
+
+  /** Append internal_deref_items to @p targets, each guarded by @p base and
+   *  its pointer guard, renamed now: a later write may change the pointer. */
+  void collect_write_targets(
+    const guard2tc &base,
+    std::vector<write_targett> &targets);
+
+  /** Assign each target a nondet value; a string literal is reported by
+   *  check_read_only_write and left unchanged. */
+  void write_nondet_targets(const std::vector<write_targett> &targets);
+
   /** Analyze the shared varables in a function call, this is because an
    * argumemt may be renamed to constant bool in symex_function_call_code(),
    * while we need to get the information for context switch.*/
@@ -1847,6 +2088,8 @@ protected:
 
   void
   get_value_set(const expr2tc &expr, value_setst::valuest &value_set) override;
+
+  void points_to(const expr2tc &expr, value_setst::valuest &value_set) override;
 
   bool has_failed_symbol(const expr2tc &expr, const symbolt *&symbol) override;
 
