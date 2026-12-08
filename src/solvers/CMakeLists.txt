@@ -8,16 +8,13 @@ set(ESBMC_ENABLE_bitwuzla 0)
 set(ESBMC_ENABLE_smtlib 0)
 
 # Camada is the SMT abstraction layer this project uses for Z3, CVC5,
-# Bitwuzla, MathSAT, and Yices. This file:
-#   1. Returns early if no camada-backed solver is enabled.
-#   2. Uses the install CAMADA_DIR names, or else, when DOWNLOAD_DEPENDENCIES
+# Bitwuzla, MathSAT, Yices and SMT-LIB. The solver layer includes it
+# unconditionally, so it is needed even with every ENABLE_<solver> off. This
+# file:
+#   1. Uses the install CAMADA_DIR names, or else, when DOWNLOAD_DEPENDENCIES
 #      is on, downloads and unpacks the pinned prebuilt release into the build
 #      tree; failing both, looks for a system install.
-#   3. Wires camada into the solvers library and the global solver list.
-
-if(NOT (ENABLE_Z3 OR ENABLE_CVC5 OR ENABLE_MATHSAT OR ENABLE_YICES OR ENABLE_BITWUZLA))
-  return()
-endif()
+#   2. Wires camada into the solvers library and the global solver list.
 
 # Empty by default: a camada tree left in a developer's home directory must not
 # silently take the place of the pinned release (its version is unchecked and
